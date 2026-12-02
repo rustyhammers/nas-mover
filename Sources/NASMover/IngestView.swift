@@ -170,8 +170,38 @@ struct IngestSheet: View {
     @State private var error: String?
     @State private var confirm = false
     @State private var dateTouched = false
+    // "Other" shoot type: a one-off type and folder, typed in here instead of a saved template.
+    @AppStorage("ingestOther.type") private var otherType = ""
+    @AppStorage("ingestOther.share") private var otherShare = ""
+    @AppStorage("ingestOther.rel") private var otherRel = ""
+    @AppStorage("ingestOther.folders") private var otherFolders = "A Cam, B Cam, _Audio"
+    @AppStorage("ingestOther.datePrefix") private var otherDatePrefix = true
+    @State private var choosingFolder = false
+    @State private var pickedFolder: Location?
 
-    private var template: ShootTemplate? { templates.templates.first { $0.id == templateID } }
+    static let otherID = UUID(uuidString: "00000000-0000-0000-0000-0000000000FF")!
+    private var isOther: Bool { templateID == Self.otherID }
+    private var otherFolderList: [String] {
+        var seen = Set<String>()
+        return otherFolders.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
+            .filter { !$0.isEmpty && !$0.contains("..") && seen.insert($0).inserted }
+    }
+    private var otherLocation: Location? {
+        guard !otherShare.isEmpty, let share = shares.list(.qnap).first(where: { $0.name == otherShare }) else { return nil }
+        return Location(share: share, rel: otherRel)
+    }
+    /// The saved template, or for "Other" one built from the fields above (no history or required cards).
+    private var template: ShootTemplate? {
+        if isOther {
+            guard !otherShare.isEmpty else { return nil }
+            let type = otherType.trimmingCharacters(in: .whitespaces)
+            return ShootTemplate(id: Self.otherID, name: type.isEmpty ? "Other" : type, shareName: otherShare, parent: otherRel,
+                                 folders: otherFolderList, cardRoles: otherFolderList, requiredRoles: [],
+                                 audioFolders: otherFolderList, history: [])
+        }
+        return templates.templates.first { $0.id == templateID }
+    }
     private var warnings: [IngestCheck] { checks.filter { $0.level == .warning } }
     private var cardsWithMedia: [Card] { model.cards.filter { !$0.media.isEmpty } }
     /// A Mac source can go to an audio folder or any camera folder (e.g. a 360 camera on USB).
@@ -184,7 +214,8 @@ struct IngestSheet: View {
     private var folderName: String {
         let f = DateFormatter()
         f.dateFormat = "MM.dd"
-        return f.string(from: date) + " " + name.trimmingCharacters(in: .whitespaces)
+        let n = name.trimmingCharacters(in: .whitespaces)
+        return isOther && !otherDatePrefix ? n : f.string(from: date) + " " + n
     }
 
     var body: some View {
@@ -196,8 +227,41 @@ struct IngestSheet: View {
                     Text("Shoot type").foregroundStyle(.secondary)
                     Picker("", selection: $templateID) {
                         ForEach(templates.templates) { Text($0.name).tag(UUID?.some($0.id)) }
+                        Divider()
+                        Text("Other…").tag(UUID?.some(Self.otherID))
                     }
                     .labelsHidden().frame(maxWidth: 280)
+                }
+                if isOther {
+                    GridRow {
+                        Text("Type").foregroundStyle(.secondary)
+                        TextField("e.g. Corporate Interview, Music Video", text: $otherType).textFieldStyle(.roundedBorder)
+                    }
+                    GridRow {
+                        Text("Goes in").foregroundStyle(.secondary)
+                        HStack {
+                            Text(otherLocation?.breadcrumb ?? (otherShare.isEmpty ? "No folder chosen" : "QNAP › \(otherShare) (not found)"))
+                                .font(.callout).lineLimit(1).truncationMode(.head)
+                                .foregroundStyle(otherLocation == nil ? .orange : .primary)
+                            Button("Choose…") { pickedFolder = otherLocation; choosingFolder = true }
+                        }
+                    }
+                    GridRow {
+                        Text("Card folders").foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 4) {
+                            TextField("A Cam, B Cam, _Audio", text: $otherFolders).textFieldStyle(.roundedBorder)
+                            HStack {
+                                Text("Comma-separated; \"_Audio/PR-2\" for nested. Each is created in the shoot folder.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                Spacer()
+                                Toggle("Date in folder name", isOn: $otherDatePrefix).toggleStyle(.checkbox).controlSize(.small)
+                                Button("Save as Template") { saveOtherAsTemplate() }
+                                    .controlSize(.small)
+                                    .disabled(otherLocation == nil || otherFolderList.isEmpty || otherType.trimmingCharacters(in: .whitespaces).isEmpty)
+                                    .help("Adds this type to the Shoot type menu so it's one click next time.")
+                            }
+                        }
+                    }
                 }
                 GridRow {
                     Text("Shoot date").foregroundStyle(.secondary)
@@ -291,6 +355,33 @@ struct IngestSheet: View {
         .onAppear(perform: setUp)
         .onChange(of: model.cards) { _, _ in setUp() }
         .task(id: signature) { await plan() }
+        .onChange(of: templateID) { _, _ in
+            // Card assignments name folders of the previous type; drop the ones the new type doesn't have.
+            let valid = Set(template?.cardRoles ?? []), mac = Set(macFolders)
+            roles = roles.filter { valid.contains($0.value) }
+            audioDest = audioDest.filter { mac.contains($0.value) }
+        }
+        .onChange(of: otherFolders) { _, _ in
+            let valid = Set(otherFolderList)
+            if isOther { roles = roles.filter { valid.contains($0.value) }; audioDest = audioDest.filter { valid.contains($0.value) } }
+        }
+        .sheet(isPresented: $choosingFolder) {
+            VStack(alignment: .leading, spacing: 12) {
+                LocationPicker(title: "Put the shoot folder inside (open it)", location: $pickedFolder, defaultHost: .qnap, lockHost: true)
+                HStack {
+                    Spacer()
+                    Button("Cancel") { choosingFolder = false }.keyboardShortcut(.cancelAction)
+                    Button("Use This Folder") {
+                        if let l = pickedFolder { otherShare = l.share.name; otherRel = l.rel }
+                        choosingFolder = false
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(pickedFolder?.host != .qnap)
+                }
+            }
+            .padding(20)
+            .frame(width: 560, height: 520)
+        }
         .confirmationDialog("Start this ingest?", isPresented: $confirm) {
             Button("Ingest") { Task { await start() } }
         } message: {
@@ -299,19 +390,20 @@ struct IngestSheet: View {
     }
 
     private var canStart: Bool {
-        !planning && !starting && shootPath != nil && !name.trimmingCharacters(in: .whitespaces).isEmpty
+        (!isOther || (otherLocation != nil && !otherFolderList.isEmpty)) && !planning && !starting && shootPath != nil && !name.trimmingCharacters(in: .whitespaces).isEmpty
             && (!cardPlans.isEmpty || !audioPlans.isEmpty)
             && (warnings.isEmpty || reason.trimmingCharacters(in: .whitespaces).count >= 3)
     }
 
     private var summary: String {
-        var lines = cardPlans.map { "\($0.card.name) → \(relative($0.dest))" }
+        var lines = isOther ? ["Type: \(template?.name ?? "Other")"] : []
+        lines += cardPlans.map { "\($0.card.name) → \(relative($0.dest))" }
         lines += audioPlans.map { "\($0.source.name) (Mac) → \(relative($0.dest))" }
         return lines.joined(separator: "\n")
     }
 
     private var signature: String {
-        "\(shares.list(.qnap).count)|\(model.cards.count)|\(templateID?.uuidString ?? "")|\(folderName)|\(roles.sorted { $0.key < $1.key })|\(audioDest.sorted { $0.key < $1.key })"
+        "\(shares.list(.qnap).count)|\(model.cards.count)|\(templateID?.uuidString ?? "")|\(isOther ? "\(otherShare)/\(otherRel)|\(otherFolderList)|\(otherType)" : "")|\(folderName)|\(roles.sorted { $0.key < $1.key })|\(audioDest.sorted { $0.key < $1.key })"
     }
 
     private func relative(_ path: String) -> String {
@@ -331,7 +423,10 @@ struct IngestSheet: View {
 
     /// Works out where everything goes and what looks wrong. Nothing changes on the NAS here.
     private func plan() async {
-        guard let t = template else { return }
+        guard let t = template else {
+            if isOther { shootPath = nil; checks = []; cardPlans = []; audioPlans = []; planning = false }
+            return
+        }
         await shares.loadIfNeeded()
         guard let share = shares.list(.qnap).first(where: { $0.name == t.shareName }) else {
             error = "The template's share “\(t.shareName)” isn't on the QNAP."
@@ -341,7 +436,7 @@ struct IngestSheet: View {
         error = nil
         await model.loadHistory(t, shares: shares)
         let year = Calendar.current.component(.year, from: date)
-        let shoot = share.path + "/" + t.parentPath(year: year) + "/" + folderName
+        let shoot = ([share.path, t.parentPath(year: year), folderName].filter { !$0.isEmpty }).joined(separator: "/")
         shootPath = name.trimmingCharacters(in: .whitespaces).isEmpty ? nil : shoot
         var out: [IngestCheck] = []
         var plans: [CardPlan] = []
@@ -424,6 +519,20 @@ struct IngestSheet: View {
         planning = false
     }
 
+    private func saveOtherAsTemplate() {
+        guard let t = template else { return }
+        var new = t
+        new.id = UUID()
+        new.parent = otherRel
+        if let i = templates.templates.firstIndex(where: { $0.name.lowercased() == new.name.lowercased() }) {
+            new.id = templates.templates[i].id
+            templates.templates[i] = new
+        } else {
+            templates.templates.append(new)
+        }
+        templateID = new.id
+    }
+
     private func start() async {
         guard let t = template, let shoot = shootPath,
               let share = shares.list(.qnap).first(where: { $0.name == t.shareName }) else { return }
@@ -436,7 +545,7 @@ struct IngestSheet: View {
             if !cardPlans.isEmpty {
                 let id = NAS.newJobID("ingest")
                 let shootLoc = Location(share: share, rel: String(shoot.dropFirst(share.path.count + 1)))
-                var job = JobSpec(id: id, title: "Ingest: \(shootLoc.breadcrumb)" + (warnings.isEmpty ? "" : " (warned: \(reason))"), runner: .qnap)
+                var job = JobSpec(id: id, title: "Ingest\(isOther ? " (\(t.name))" : ""): \(shootLoc.breadcrumb)" + (warnings.isEmpty ? "" : " (warned: \(reason))"), runner: .qnap)
                 for (i, p) in cardPlans.enumerated() {
                     let list = "card\(i + 1).list"
                     job.lists[list] = p.card.media.map(\.path)

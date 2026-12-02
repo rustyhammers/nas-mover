@@ -9,6 +9,8 @@ struct LocationPicker: View {
     @Binding var location: Location?
     var checked: Binding<[Location]>? = nil
     var defaultHost: HostID = .qnap
+    /// Only `defaultHost` can be chosen (the NAS switch is hidden).
+    var lockHost = false
 
     @EnvironmentObject var shares: ShareStore
     @State private var host: HostID = .qnap
@@ -26,11 +28,13 @@ struct LocationPicker: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title).font(.headline)
-            Picker("NAS", selection: $host) {
-                ForEach(HostID.allCases) { Text($0.name).tag($0) }
+            if !lockHost {
+                Picker("NAS", selection: $host) {
+                    ForEach(HostID.allCases) { Text($0.name).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
 
             Picker("Share", selection: shareBinding) {
                 Text("Choose a share…").tag(Share?.none)
