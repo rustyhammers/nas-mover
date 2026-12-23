@@ -176,7 +176,9 @@ final class ChecksumTracker: ObservableObject {
                     let info = try await NAS.jobs(j.host).first { $0.id == j.id }
                     guard let self else { return }
                     guard let info else { self.error = "The checksum job is gone from the \(j.host.name)."; break }
-                    if info.isRunning || info.state == "starting" {
+                    if info.isQueued || info.paused {
+                        self.progress = info.paused ? "Paused" : info.phase
+                    } else if info.isRunning || info.state == "starting" {
                         let sides = info.verifySides.map { "\($0.host.name) \($0.total > 0 ? Int(Double($0.done) / Double($0.total) * 100) : 0)%" }
                         self.progress = sides.isEmpty ? info.phase : "Checksumming: " + sides.joined(separator: " · ")
                     } else if info.state == "done" || info.state == "failed" {

@@ -159,7 +159,7 @@ struct JobInfo: Identifiable {
     var id: String
     var host: HostID
     var title: String
-    var state: String      // running | done | failed | cancelled
+    var state: String      // starting | queued | running | done | failed | cancelled
     var phase: String
     var result: String
     var doneFiles: Int
@@ -173,8 +173,13 @@ struct JobInfo: Identifiable {
     var verifyPending: Bool = false
     /// Checksum progress per NAS: (host, bytes checked, bytes to check).
     var verifySides: [(host: HostID, done: Int64, total: Int64)] = []
+    /// Frozen by Pause (state stays "running").
+    var paused: Bool = false
 
     var isRunning: Bool { state == "running" }
+    var isQueued: Bool { state == "queued" }
+    /// Not finished yet: starting, queued, running or paused.
+    var isActive: Bool { isRunning || isQueued || state == "starting" }
     var isHashing: Bool { phase.hasPrefix("Verifying") || phase.hasPrefix("Hashing") }
     var fraction: Double {
         guard totalBytes > 0 else { return totalFiles > 0 ? Double(doneFiles) / Double(totalFiles) : 0 }

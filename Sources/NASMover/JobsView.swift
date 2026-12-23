@@ -35,6 +35,8 @@ struct JobRow: View {
     @EnvironmentObject var store: JobStore
     @State private var confirmCancel = false
     @State private var confirmRemove = false
+    @State private var busy = false
+    @State private var actionError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -44,7 +46,18 @@ struct JobRow: View {
                 Spacer()
                 Text(job.host.name).font(.caption).foregroundStyle(.secondary)
             }
-            if job.isRunning || job.state == "starting" {
+            if job.isQueued {
+                Label(job.phase.isEmpty ? "Queued" : job.phase, systemImage: "clock")
+                    .foregroundStyle(.secondary).lineLimit(2)
+            } else if job.paused {
+                HStack(spacing: 10) {
+                    Label("Paused", systemImage: "pause.circle.fill").foregroundStyle(.orange)
+                    ProgressView(value: job.fraction).frame(maxWidth: 260)
+                    Text("\(fmtBytes(job.doneBytes)) of \(fmtBytes(job.totalBytes))").font(.callout).foregroundStyle(.secondary).monospacedDigit()
+                    Spacer()
+                }
+                if !job.phase.isEmpty { Text("Stopped while: \(job.phase)").font(.caption).foregroundStyle(.secondary) }
+            } else if job.isRunning || job.state == "starting" {
                 LiveProgress(job: job, stats: store.stats(job))
             } else {
                 HStack {
@@ -56,14 +69,29 @@ struct JobRow: View {
             }
             HStack {
                 Button("Log", action: showLog)
-                if job.isRunning || job.state == "starting" {
+                if job.isQueued {
+                    Button("Start Now") { act { try await NAS.startNow(job) } }
+                        .help("Stop waiting and start alongside the jobs ahead of it.")
+                    Button("Cancel", role: .destructive) { confirmCancel = true }
+                } else if job.isRunning {
+                    if job.paused {
+                        Button("Resume") { act { try await NAS.resume(job) } }
+                    } else {
+                        Button("Pause") { act { try await NAS.pause(job) } }
+                            .help("Freezes the job on the NAS; Resume carries on from the same spot. Jobs queued behind it can start meanwhile.")
+                    }
+                    Button("Cancel", role: .destructive) { confirmCancel = true }
+                } else if job.state == "starting" {
                     Button("Cancel", role: .destructive) { confirmCancel = true }
                 } else {
                     Button("Remove from list") { confirmRemove = true }
                 }
+                if busy { ProgressView().controlSize(.small) }
+                if let actionError { Text(actionError).font(.caption).foregroundStyle(.red).lineLimit(2) }
                 Spacer()
             }
             .controlSize(.small)
+            .disabled(busy)
         }
         .confirmationDialog("Cancel this job?", isPresented: $confirmCancel) {
             Button("Cancel Job", role: .destructive) { Task { try? await NAS.cancel(job); await store.refresh() } }
@@ -80,7 +108,9 @@ struct JobRow: View {
     private var stateBadge: some View {
         let (icon, color): (String, Color) = {
             switch job.state {
+            case "running" where job.paused: return ("pause.circle.fill", .orange)
             case "running", "starting": return ("arrow.triangle.2.circlepath", .blue)
+            case "queued": return ("clock.fill", .secondary)
             case "done": return ("checkmark.circle.fill", .green)
             case "failed": return ("xmark.octagon.fill", .red)
             case "cancelled": return ("stop.circle.fill", .orange)
@@ -88,6 +118,16 @@ struct JobRow: View {
             }
         }()
         return Image(systemName: icon).foregroundStyle(color)
+    }
+
+    private func act(_ f: @escaping () async throws -> Void) {
+        busy = true
+        actionError = nil
+        Task {
+            do { try await f() } catch { actionError = error.localizedDescription }
+            await store.refresh()
+            busy = false
+        }
     }
 
     private var summaryText: String {

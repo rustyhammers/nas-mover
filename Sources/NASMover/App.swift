@@ -181,7 +181,7 @@ final class JobStore: ObservableObject {
     @Published var error: String?
     /// Recent (time, amount) samples per running job and phase, for a speed that reflects the last ~30 s.
     private var samples: [String: [(Date, Double)]] = [:]
-    var runningCount: Int { jobs.filter { $0.isRunning || $0.state == "starting" }.count }
+    var runningCount: Int { jobs.filter(\.isActive).count }
 
     func refresh() async {
         guard AppSettings.shared.isConfigured else { jobs = []; return }
@@ -202,7 +202,7 @@ final class JobStore: ObservableObject {
         }
         jobs = all.sorted { $0.id > $1.id }
         let now = Date()
-        for j in jobs where j.isRunning {
+        for j in jobs where j.isRunning && !j.paused {
             let key = j.id + (j.isHashing ? "#hash" : "#copy")
             var s = samples[key] ?? []
             let slow = j.verifySides.filter { $0.total > 0 }.min { Double($0.done) / Double($0.total) < Double($1.done) / Double($1.total) }

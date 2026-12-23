@@ -30,6 +30,10 @@
 #                  Ingest: after verifying, record every card file (size, date, name, MD5, where it went) in the ledger
 #   CC_ROOT CC_LIST CC_SEARCH CC_SEARCH_NAME CC_CARD
 #                  Card check job: is every listed card file in CC_SEARCH with the same MD5? (safe to format)
+#   QUEUE_KEYS     NAS boxes this job reads or writes (e.g. "qnap unas"). The job waits ("queued") until every
+#                  earlier job on this box that shares a key has finished, is paused, or this one is told to start
+#                  now (a "startnow" file in its folder). Pause/resume is done from outside: SIGSTOP/SIGCONT to the
+#                  job's process group plus a "paused" file, so a paused job doesn't hold the queue.
 
 TOOL_VERSION=1.4
 J="$1"
@@ -120,9 +124,15 @@ rs() { # rsync with this step's options; backups go to the recycle bin
 	else
 		# Pulling from the UNAS: rsync 3.0.7 also sends --backup-dir to the remote sender, unquoted,
 		# so give it a link without spaces (the job folder) that points at the real backup folder.
-		mkdir -p "$bk" && ln -sfn "$bk" "$(pwd)/backup.$ci" || return 1
+		# copy_op makes the link before starting the parallel workers (racing ln -sfn calls fail with "File exists").
+		backup_link || return 1
 		$RS $opts -b "--backup-dir=$(pwd)/backup.$ci" "$@"
 	fi
+}
+backup_link() { # the job-folder link rs() uses when pulling from the UNAS; safe to call again
+	mkdir -p "$bk" || return 1
+	[ -L "$(pwd)/backup.$ci" ] && return 0
+	ln -sfn "$bk" "$(pwd)/backup.$ci" 2>/dev/null || [ -L "$(pwd)/backup.$ci" ]
 }
 make_chunks() { # n: split the work list into STREAMS chunk files
 	if [ "$list" = ALL ]; then
@@ -139,6 +149,7 @@ copy_op() {
 	load_copy $1
 	printf '%s\n' "$tp" | nm "$th" mkdir || return 1
 	make_chunks $1 || return 1
+	if [ -n "$bk" ] && [ "$th" = "$RUNNER" ] && [ "$fh" != "$RUNNER" ]; then backup_link || return 1; fi
 	pids=""
 	i=0
 	for c in chunk.$1.*; do
@@ -514,6 +525,13 @@ purge() {
 
 on_cancel() {
 	trap '' TERM INT
+	if [ "$QUEUED" = 1 ]; then
+		date +%s > finished
+		echo "Cancelled before it started. Nothing was copied." > result
+		echo cancelled > state
+		say "Cancelled while queued"
+		exit 1
+	fi
 	kill -TERM 0 2>/dev/null   # rsync workers, hashing and the progress loop (this shell ignores it)
 	sleep 1
 	say "Cancelling: tidying up permissions"
@@ -529,7 +547,44 @@ on_cancel() {
 	echo cancelled > state
 	exit 1
 }
+# The first earlier job on this box that is still running or queued, not paused, and shares a NAS with this one.
+queue_ahead() {
+	me=$(basename "$J")
+	for d in $(ls "$J/.." | sort); do
+		[ "$d" = "$me" ] && return 0
+		o="$J/../$d"
+		[ -f "$o/paused" ] && continue
+		case "$(cat "$o/state" 2>/dev/null)" in running|queued|starting) ;; *) continue ;; esac
+		op=$(cat "$o/pid" 2>/dev/null)
+		[ -n "$op" ] && kill -0 "$op" 2>/dev/null || continue
+		grep -q runner.sh "/proc/$op/cmdline" 2>/dev/null || continue
+		ok=$(cat "$o/queuekeys" 2>/dev/null)
+		[ -z "$ok" ] && { echo "$d"; return 0; }   # older job without keys: assume it shares
+		for k in $QUEUE_KEYS; do
+			case " $ok " in *" $k "*) echo "$d"; return 0 ;; esac
+		done
+	done
+}
+
 trap on_cancel TERM INT
+if [ -n "$QUEUE_KEYS" ]; then
+	echo "$QUEUE_KEYS" > queuekeys
+	QUEUED=1
+	last=""
+	while [ ! -f startnow ]; do
+		ahead=$(queue_ahead)
+		[ -z "$ahead" ] && break
+		if [ "$ahead" != "$last" ]; then
+			[ -z "$last" ] && echo queued > state
+			say "Queued: waiting for $(cat "$J/../$ahead/title" 2>/dev/null || echo "$ahead")"
+			last=$ahead
+		fi
+		sleep 10
+	done
+	[ -f startnow ] && [ -n "$last" ] && say "Started ahead of the queue"
+	rm -f startnow
+	QUEUED=0
+fi
 echo running > state
 date +%s > started
 progress_loop &

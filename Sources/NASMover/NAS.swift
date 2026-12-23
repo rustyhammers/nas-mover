@@ -57,6 +57,21 @@ struct JobSpec {
     var ingestShoot: String?
     /// Card check job: card files to look for (by name and MD5) in `search`.
     var cardCheck: (card: Card, list: String, search: Location)?
+
+    /// The NAS boxes this job reads or writes. Jobs that share one run one after another (see QUEUE_KEYS in runner.sh).
+    /// Emptying the recycle bin is quick and never waits.
+    var queueKeys: [HostID] {
+        guard purge.isEmpty else { return [] }
+        var h = Set<HostID>()
+        for c in copies { h.insert(c.from.host); h.insert(c.toHost) }
+        for r in recycles { h.insert(r.host) }
+        if let (a, b) = audit { h.insert(a.host); h.insert(b.host) }
+        if let b = beside { h.insert(b.host) }
+        if let r = retireCheck { h.insert(r.host) }
+        if cardCheck != nil || ingestShoot != nil { h.insert(.qnap) }
+        if h.isEmpty { h.insert(runner) }
+        return h.map { $0 }.sorted { $0.rawValue < $1.rawValue }
+    }
 }
 
 struct FileEntry {
@@ -420,6 +435,8 @@ enum NAS {
             ("EXCLUDES", home + "/.nasmover/excludes.txt"),
             ("VERIFY", job.verify ? "1" : "0"),
         ]
+        let keys = job.queueKeys
+        if !keys.isEmpty { env.append(("QUEUE_KEYS", keys.map(\.rawValue).joined(separator: " "))) }
         if let vf = job.verifyFolder { env.append(("VF_PATH", vf)) }
         if !job.purge.isEmpty {
             env.append(("PURGE_LIST", dir + "/purge.list"))
@@ -490,10 +507,11 @@ enum NAS {
         for d in */; do
           d=${d%/}
           [ -f "$d/job.env" ] || continue
-          printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$d" "$(cat "$d/title" 2>/dev/null)" "$(cat "$d/state" 2>/dev/null)" \
+          printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$d" "$(cat "$d/title" 2>/dev/null)" "$(cat "$d/state" 2>/dev/null)" \
             "$(cat "$d/phase" 2>/dev/null)" "$(cat "$d/result" 2>/dev/null)" "$(cat "$d/progress" 2>/dev/null)" \
             "$(cat "$d/total" 2>/dev/null)" "$(cat "$d/started" 2>/dev/null)" "$(cat "$d/finished" 2>/dev/null)" \
-            "$(cat "$d/hprogress" 2>/dev/null)" "$(grep -c "^VERIFY='1'" "$d/job.env" 2>/dev/null)" "$(cat "$d/hbytes" 2>/dev/null)"
+            "$(cat "$d/hprogress" 2>/dev/null)" "$(grep -c "^VERIFY='1'" "$d/job.env" 2>/dev/null)" "$(cat "$d/hbytes" 2>/dev/null)" \
+            "$([ -f "$d/paused" ] && echo 1)"
         done
         """#
         let out = try await SSH.check(target(h), "sh -s", stdin: Data(script.utf8))
@@ -520,7 +538,8 @@ enum NAS {
                     let f = part.split(separator: ":")
                     guard f.count == 3, let h = HostID(rawValue: String(f[0])), let d = Int64(f[1]), let t = Int64(f[2]) else { return nil }
                     return (h, d, t)
-                }.sorted { $0.host.rawValue < $1.host.rawValue } : []
+                }.sorted { $0.host.rawValue < $1.host.rawValue } : [],
+                paused: c.count > 12 && c[12] == "1"
             )
         }
     }
@@ -554,7 +573,40 @@ enum NAS {
 
     static func cancel(_ job: JobInfo) async throws {
         let dir = "~/.nasmover/jobs/" + shq(job.id)
-        _ = try await SSH.run(target(job.host), "kill -TERM $(cat \(dir)/pid) 2>/dev/null")
+        // A paused job can't act on TERM until it's running again.
+        _ = try await SSH.run(target(job.host), "P=$(cat \(dir)/pid) || exit 0; rm -f \(dir)/paused; kill -CONT -$P 2>/dev/null; kill -TERM $P 2>/dev/null; exit 0")
+    }
+
+    /// Freezes every process of the job (rsync workers, hashing, the runner itself). Copies stay half-done and
+    /// pick up where they were on Resume; the "paused" file lets jobs queued behind it start meanwhile.
+    static func pause(_ job: JobInfo) async throws {
+        let dir = "~/.nasmover/jobs/" + shq(job.id)
+        _ = try await SSH.check(target(job.host), "P=$(cat \(dir)/pid) && kill -STOP -$P && touch \(dir)/paused && echo \"$(date '+%F %T') Paused\" >> \(dir)/events.log")
+    }
+
+    static func resume(_ job: JobInfo) async throws {
+        let dir = "~/.nasmover/jobs/" + shq(job.id)
+        _ = try await SSH.check(target(job.host), "P=$(cat \(dir)/pid) && rm -f \(dir)/paused && kill -CONT -$P && echo \"$(date '+%F %T') Resumed\" >> \(dir)/events.log")
+    }
+
+    /// A queued job stops waiting for the jobs ahead of it and starts within ~10 s.
+    static func startNow(_ job: JobInfo) async throws {
+        _ = try await SSH.check(target(job.host), "touch ~/.nasmover/jobs/\(shq(job.id))/startnow")
+    }
+
+    /// Creates `name` inside `parent` and returns it. UNAS folders go to the UniFi Drive owner, like copied ones.
+    static func makeFolder(_ parent: Location, _ name: String) async throws -> Location {
+        let path = parent.fullPath + "/" + name
+        var script = "[ -e \(shq(path)) ] && { echo 'Something with that name is already there.' >&2; exit 1; }\n"
+        if parent.host == .unas {
+            script += "mkdir \(shq(path)) || exit 1\nchmod 770 \(shq(path))\n"
+            if !settings.unasOwner.isEmpty { script += "chown \(shq(settings.unasOwner)) \(shq(path))\n" }
+        } else {
+            // Like folders made over SMB: rw for everyone.
+            script += "umask 000\nmkdir \(shq(path)) || exit 1\n"
+        }
+        _ = try await SSH.check(target(parent.host), "sh -s", stdin: Data(script.utf8))
+        return parent.child(name)
     }
 
     static func log(_ job: JobInfo) async throws -> String {

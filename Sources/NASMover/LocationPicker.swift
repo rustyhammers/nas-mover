@@ -22,6 +22,8 @@ struct LocationPicker: View {
     @State private var deleting = false
     @State private var notice: String?
     @State private var sizeOwner = UUID().uuidString
+    @State private var newFolderName = ""
+    @State private var askingNewFolder = false
 
     private var multi: Bool { checked != nil }
 
@@ -60,6 +62,9 @@ struct LocationPicker: View {
                         .truncationMode(.head)
                         .textSelection(.enabled)
                     Spacer()
+                    Button { newFolderName = ""; askingNewFolder = true } label: { Image(systemName: "folder.badge.plus") }
+                        .help("New folder here")
+                        .disabled(inRecycle(loc) || loading)
                 }
                 .padding(8)
                 .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(multi ? 0.06 : 0.12)))
@@ -126,6 +131,14 @@ struct LocationPicker: View {
         .onChange(of: host) { _, h in if location != nil && location?.host != h { location = nil } }
         .onChange(of: location) { _, l in if let l, l.host != host { host = l.host } }
         .task(id: location) { await load() }
+        .alert("New folder in \(location?.displayName ?? "")", isPresented: $askingNewFolder) {
+            TextField("Name", text: $newFolderName)
+            Button("Create") { Task { await createFolder() } }
+                .disabled(!validFolderName)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(multi ? "It's created on the \(host.name) right away." : "It's created on the \(host.name) right away and opened, ready to use.")
+        }
         .confirmationDialog(deleteTitle, isPresented: Binding(get: { !pendingDelete.isEmpty }, set: { if !$0 { pendingDelete = [] } })) {
             let items = pendingDelete
             Button("Move to Recycle Bin", role: .destructive) { Task { await delete(items) } }
@@ -218,6 +231,28 @@ struct LocationPicker: View {
             checked.wrappedValue.removeAll { items.contains($0) }
         } else {
             for i in items where !checked.wrappedValue.contains(i) { checked.wrappedValue.append(i) }
+        }
+    }
+
+    private var validFolderName: Bool {
+        let n = newFolderName.trimmingCharacters(in: .whitespaces)
+        return !n.isEmpty && !n.contains("/") && !n.hasPrefix(".") && n != Share.recycleFolder && !folders.contains(n)
+    }
+
+    private func createFolder() async {
+        guard let loc = location, validFolderName else { return }
+        let name = newFolderName.trimmingCharacters(in: .whitespaces)
+        do {
+            let made = try await NAS.makeFolder(loc, name)
+            if multi {
+                await load()
+                notice = "Created \(name)"
+            } else {
+                location = made
+                filter = ""
+            }
+        } catch {
+            self.error = "Couldn't create \(name): \(error.localizedDescription)"
         }
     }
 
